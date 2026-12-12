@@ -19,16 +19,49 @@ machines. For batch jobs raise the relevant ``*_MIN_INTERVAL`` env var.
 from __future__ import annotations
 
 import logging
+import os
 import random
 import threading
 import time
 from typing import Any
 
 import requests
+from requests.exceptions import (
+    ChunkedEncodingError,
+    ConnectTimeout,
+    ConnectionError,
+    ProxyError,
+    ReadTimeout,
+)
 
 from backtest.loaders.base import positive_env_float
 
 logger = logging.getLogger(__name__)
+
+
+class SourceUnavailable(requests.RequestException):
+    """Raised when a data source is intentionally skipped (e.g. its required
+    proxy is known to be down). Carries a clean, demo-safe message instead of a
+    raw network traceback."""
+
+# Transient network conditions that are worth retrying. The big one in practice
+# is ProxyError: a flaky local proxy (ClashX, a corporate or IDE-injected proxy)
+# will intermittently drop the connection, which surfaces as a burst of "Unable
+# to connect to proxy" errors even though the upstream host is perfectly
+# reachable. Retrying against a direct (no-proxy) path recovers transparently
+# because every provider we hit is also reachable without the proxy.
+_TRANSIENT = (
+    ProxyError,
+    ConnectTimeout,
+    ReadTimeout,
+    ConnectionError,
+    ChunkedEncodingError,
+)
+
+# Per-attempt ceiling for a direct retry. Eastmoney's push2 host is reachable
+# without a proxy but is slower (~10-12s), so the default socket timeout is
+# raised for the fallback leg to avoid a false ReadTimeout.
+_DIRECT_TIMEOUT = 25.0
 
 # Default User-Agent. Many free quote endpoints reject the bare urllib/requests
 # UA, so we present a normal desktop browser string. Loaders may override.
@@ -93,6 +126,12 @@ _THROTTLE = HostThrottle()
 _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
 
+# A second, proxy-disabled session per bucket. When the env proxy is flaky we
+# retry the exact same request through this session (trust_env=False) so a
+# dead/flapping local proxy never takes the whole data layer down — every host
+# we depend on is also reachable directly.
+_DIRECT_SESSIONS: dict[str, requests.Session] = {}
+
 
 def _session_for(bucket: str) -> requests.Session:
     with _SESSIONS_LOCK:
@@ -101,6 +140,55 @@ def _session_for(bucket: str) -> requests.Session:
             session = requests.Session()
             _SESSIONS[bucket] = session
         return session
+
+
+def _direct_session_for(bucket: str) -> requests.Session:
+    with _SESSIONS_LOCK:
+        session = _DIRECT_SESSIONS.get(bucket)
+        if session is None:
+            session = requests.Session()
+            session.trust_env = False
+            _DIRECT_SESSIONS[bucket] = session
+        return session
+
+
+def _max_http_retries() -> int:
+    """Number of transient-failure retries before giving up (env-overridable)."""
+    return int(positive_env_float("VIBE_TRADING_HTTP_RETRIES", 3.0))
+
+
+def _http_backoff(attempt: int) -> float:
+    """Small, growing pause between retries so a flapping proxy can recover."""
+    return min(0.4 * attempt, 2.0)
+
+
+def _is_transient(exc: Exception) -> bool:
+    """True if ``exc`` (or any exception in its ``__cause__``/``__context__``
+    chain) is a retryable transient network error.
+
+    A flaky proxy rarely raises a bare :class:`ProxyError`; instead the failed
+    CONNECT surfaces as a wrapped :class:`ConnectionError` whose cause is a
+    low-level ``RemoteDisconnected``/``Remote end closed connection``. Walking
+    the cause chain catches both shapes.
+    """
+    seen = set()
+    node: Exception | None = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, _TRANSIENT):
+            return True
+        # urllib3's RemoteDisconnected (and friends) sometimes survive as a
+        # wrapped cause rather than a directly-importable class. Match by name
+        # or by the canonical "Remote end closed connection" message.
+        name = type(node).__name__
+        text = str(node)
+        if name in ("RemoteDisconnected", "ProtocolError", "ConnectionResetError") \
+                or "Remote end closed" in text \
+                or "Connection aborted" in text \
+                or "Connection reset" in text:
+            return True
+        node = node.__cause__ or node.__context__
+    return False
 
 
 def resolve_min_interval(env_name: str, default: float) -> float:
@@ -141,15 +229,66 @@ def throttled_get(
         The :class:`requests.Response`; the caller decides how to parse it.
 
     Raises:
-        requests.RequestException: Propagated unchanged for the caller's retry
-            policy to classify as transient.
+        requests.RequestException: Re-raised after all transient-failure retries
+            are exhausted. The transient set (proxy flaps, connection resets,
+            timeouts) is retried with a direct (no-proxy) fallback leg so a flaky
+            local proxy cannot black out the data layer.
     """
     merged_headers = {"User-Agent": DEFAULT_USER_AGENT}
     if headers:
         merged_headers.update(headers)
     _THROTTLE.wait(host_key, min_interval)
-    session = _session_for(host_key)
-    return session.get(url, params=params, headers=merged_headers, timeout=timeout)
+
+    # Graceful opt-out for Eastmoney: it is only reachable through the user's
+    # local proxy on this machine, and when that proxy is down there is nothing
+    # to retry against. The demo launcher's preflight sets VMAX_EASTMONEY_OFF=1
+    # when it detects Eastmoney is unreachable, so we skip the network attempt
+    # entirely and surface a clean, non-scary error instead of a storm of
+    # ProxyError/RemoteDisconnected tracebacks in the TUI.
+    if (
+        os.environ.get("VMAX_EASTMONEY_OFF") == "1"
+        and "eastmoney" in (host_key or url)
+    ):
+        raise SourceUnavailable(
+            "EastMoney 数据源当前不可用（需本地代理，且代理未运行），已跳过"
+        )
+
+    # Decide whether a proxy->direct fallback is even possible: only when the
+    # environment actually configures a proxy. If not, both legs are identical
+    # (direct) and we just retry in place.
+    proxy_configured = bool(
+        os.environ.get("HTTP_PROXY")
+        or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("http_proxy")
+        or os.environ.get("https_proxy")
+    )
+    proxied = _session_for(host_key)
+    direct = _direct_session_for(host_key)
+
+    last_exc: Exception | None = None
+    for attempt in range(1, _max_http_retries() + 1):
+        # Leg 0: honor the env proxy (fast path when the proxy is healthy).
+        # Leg >=1: bypass the proxy entirely — covers a dead/flapping proxy.
+        use_direct = proxy_configured and attempt > 1
+        session = direct if use_direct else proxied
+        req_timeout = _DIRECT_TIMEOUT if use_direct else timeout
+        try:
+            return session.get(
+                url, params=params, headers=merged_headers, timeout=req_timeout
+            )
+        except Exception as exc:  # noqa: BLE001 - we classify before retrying
+            if not _is_transient(exc):
+                raise
+            last_exc = exc
+            kind = "direct" if use_direct else "proxy"
+            logger.warning(
+                "transient HTTP error on %s leg (attempt %d/%d, host=%s): %s",
+                kind, attempt, _max_http_retries(), host_key, exc,
+            )
+            if attempt < _max_http_retries():
+                time.sleep(_http_backoff(attempt))
+    assert last_exc is not None
+    raise last_exc
 
 
 def throttled_get_json(

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any, Optional
 
 try:
@@ -22,8 +23,33 @@ try:
 except ImportError:  # pragma: no cover - import guard
     OpenAI = None  # type: ignore
 
+try:
+    import httpx
+except ImportError:  # pragma: no cover - httpx not installed
+    httpx = None  # type: ignore
+
 
 logger = logging.getLogger(__name__)
+
+
+def _build_http_client(timeout: int):
+    """Build the httpx client for the OpenAI SDK.
+
+    By default we force a DIRECT connection (``trust_env=False``) so a flaky
+    local/system proxy can never take down the LLM — our provider (DeepSeek)
+    is reachable directly and far more stable that way. Set
+    ``VIBE_TRADING_LLM_DIRECT=0`` to fall back to the SDK default (which honors
+    the env / system proxy).
+    """
+    if httpx is None:
+        return None
+    if os.environ.get("VIBE_TRADING_LLM_DIRECT", "1") == "0":
+        return None
+    transport = httpx.HTTPTransport(retries=3)
+    # trust_env=False on the Client (NOT the transport) is what actually
+    # disables env / system proxy lookup — so a flaky local proxy can't block
+    # the LLM call. DeepSeek is reachable directly and far more stable.
+    return httpx.Client(transport=transport, timeout=timeout, trust_env=False)
 
 
 def _reasoning_of(message: Any) -> Optional[str]:
@@ -136,13 +162,17 @@ class OpenAICompatClient:
         self._extra_body = extra_body
         self._max_tokens = max_tokens
         self._tools: Optional[list[dict[str, Any]]] = None
-        self._client = OpenAI(
+        http_client = _build_http_client(timeout)
+        client_kwargs: dict[str, Any] = dict(
             api_key=self._api_key,
             base_url=self._base_url,
             timeout=timeout,
             max_retries=max_retries,
             default_headers=self._default_headers,
         )
+        if http_client is not None:
+            client_kwargs["http_client"] = http_client
+        self._client = OpenAI(**client_kwargs)
 
     def bind_tools(self, tools: Optional[list[dict[str, Any]]]) -> "OpenAICompatClient":
         """Attach OpenAI-format tool schemas; returns a bound client."""
